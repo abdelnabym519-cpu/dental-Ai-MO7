@@ -9,12 +9,15 @@ order cannot silently mislabel classes.
 Usage:
     python scripts/sync_loki_classes.py [path/to/loki.onnx] [path/to/classes.json]
 """
-import ast
 import json
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app.names_meta import parse_names
 DEFAULT_WEIGHTS = ROOT / 'models' / 'loki_31_seg.onnx'
 DEFAULT_CONFIG = ROOT / 'config' / 'loki_31_classes.json'
 
@@ -27,12 +30,9 @@ def read_model_names(onnx_path):
     if not raw:
         raise ValueError(f'{onnx_path} has no "names" entry in its ONNX metadata.')
     try:
-        names = ast.literal_eval(raw)
-    except (ValueError, SyntaxError) as exc:
-        raise ValueError(f'{onnx_path} has invalid "names" metadata: {exc}') from exc
-    if not isinstance(names, (list, tuple)) or not all(isinstance(n, str) and n for n in names):
-        raise ValueError(f'{onnx_path}: "names" metadata must be a list of non-empty strings.')
-    return list(names)
+        return parse_names(raw)
+    except ValueError as exc:
+        raise ValueError(f'{onnx_path}: {exc}') from exc
 
 
 def build(names, existing=None):

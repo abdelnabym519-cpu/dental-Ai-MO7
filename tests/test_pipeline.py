@@ -749,3 +749,37 @@ def test_sync_loki_classes_build_preserves_by_name():
     assert classes['1'] == {'label_en': 'Caries', 'label_ar': 'تسوس', 'mapped_mo7_11': None}
     assert classes['2'] == {'label_en': 'Brand new', 'label_ar': 'Brand new', 'mapped_mo7_11': None}
     assert needs_arabic == ['Brand new']
+
+
+def test_ultralytics_dict_metadata_through_fake_session(tmp_path):
+    """Real exports store names as "{0: 'Caries', ...}"; labels and names_verified must work."""
+    (tmp_path / 'loki_31_seg.onnx').touch()
+    ultralytics_names = '{' + ', '.join(f"{i}: '{name}'" for i, name in enumerate(LO31_NAMES)) + '}'
+    session = FakeSegSession(LO31_NAMES, all_classes=True)
+    session.get_modelmeta = lambda: FakeMeta({'names': ultralytics_names})
+    specs = [ModelSpec('loki_31_seg', 'Loki', tmp_path / 'loki_31_seg.onnx', lazy_load=True,
+                       classes_file=ROOT / 'config' / 'loki_31_classes.json')]
+    multi = MultiModelDetector(specs, session_factory=lambda p, providers=None: session)
+    outcome = multi.analyze(Image.new('RGB', (64, 64)), .45, .35)
+    assert len(outcome['detections']) == 31
+    by_name = {d['class_name']: d for d in outcome['detections']}
+    assert by_name['Missing teeth']['label'] == 'أسنان مفقودة'
+    assert by_name['Missing teeth']['mapped_mo7_11'] == 'missing_tooth'
+    report = multi.report()['models'][0]
+    assert report['names_verified'] is True and report['classes'] == LO31_NAMES
+
+
+def test_list_metadata_and_invalid_metadata_through_fake_session(tmp_path):
+    (tmp_path / 'a.onnx').touch()
+    (tmp_path / 'b.onnx').touch()
+    list_session = FakeSession(['Alpha', 'Beta'])
+    list_session.get_modelmeta = lambda: FakeMeta({'names': "['Alpha', 'Beta']"})
+    detector = Detector(tmp_path / 'a.onnx', model_id='a', session=list_session)
+    assert detector.names == ['Alpha', 'Beta'] and detector.names_verified is True
+
+    bad_session = FakeSession(['Alpha'])
+    bad_session.get_modelmeta = lambda: FakeMeta({'names': 'definitely not names'})
+    detector = Detector(tmp_path / 'b.onnx', model_id='b', session=bad_session)
+    assert detector.names == ['class_0']  # metadata unusable -> generated names
+    assert detector.names_verified is False
+    assert any('definitely not names' in warning for warning in detector.warnings)
