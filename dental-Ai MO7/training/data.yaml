@@ -1,0 +1,18 @@
+# Set path to your dataset root before training.
+path: /content/dataset
+train: images/train
+val: images/val
+names:
+  0: caries
+  1: periapical_lesion
+  2: impacted_tooth
+  3: root_canal_treatment
+  4: dental_crown
+  5: missing_tooth
+  6: fractured_tooth
+  7: dental_calculus
+  8: bone_loss
+  9: cyst
+  10: supernumerary_tooth
+  11: retained_root
+  12: periodontal_disease
