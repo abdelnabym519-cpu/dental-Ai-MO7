@@ -101,6 +101,16 @@
       "enabled": false,
       "class_prefix": "dcalc",
       "classes_override": ["dental_calculus"]
+    },
+    {
+      "id": "loki_31_seg",
+      "name": "Loki 31-class Seg",
+      "file": "models/loki_31_seg.onnx",
+      "enabled": true,
+      "classes_file": "config/loki_31_classes.json",
+      "provider": "CPUExecutionProvider",
+      "lazy_load": true,
+      "research_only": true
     }
   ]
 }

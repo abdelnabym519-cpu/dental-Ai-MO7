@@ -18,6 +18,7 @@ class Detection(BaseModel):
     box: BoundingBox
     model_id: str = ''
     model_name: str = ''
+    mapped_mo7_11: Optional[str] = None
 
 
 class ModelStatus(BaseModel):
