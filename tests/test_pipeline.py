@@ -1,6 +1,5 @@
 import io
 import json
-from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -11,9 +10,17 @@ from app.main import app
 from app import main
 from app.config import (MODEL_DIR, MODELS_MANIFEST, MO7_11_CLASSES, ROOT,
                         ModelSpec, discover_models, load_classes_file)
-from app.inference import MultiModelDetector, nms, postprocess, read_names
+from app.inference import Detector, MultiModelDetector, nms, postprocess, read_names
 
 client = TestClient(app)
+
+# Authoritative YOLOv8x-seg 31-class names by index (the real loki_31_seg metadata).
+REAL_LO31 = ['Caries', 'Crown', 'Filling', 'Implant', 'Malaligned', 'Mandibular Canal', 'Missing teeth',
+             'Periapical lesion', 'Retained root', 'Root Canal Treatment', 'Root Piece', 'impacted tooth',
+             'maxillary sinus', 'Bone Loss', 'Fracture teeth', 'Permanent Teeth', 'Supra Eruption', 'TAD',
+             'abutment', 'attrition', 'bone defect', 'gingival former', 'metal band', 'orthodontic brackets',
+             'permanent retainer', 'post - core', 'plating', 'wire', 'Cyst', 'Root resorption', 'Primary teeth']
+LO31_NAMES, LO31_LABELS, LO31_MAPPING = load_classes_file(ROOT / 'config' / 'loki_31_classes.json')
 
 
 class FakeValue:
@@ -57,6 +64,40 @@ class FakeSession:
         else:
             out[0, :, 0] = [320, 320, 100, 100] + [0.9 if j == self.score_class else 0.0 for j in range(self.nc)]
         return [out]
+
+
+class FakeSegSession(FakeSession):
+    """YOLOv8-seg style session: detections plus a 32-channel proto/mask output."""
+
+    def __init__(self, names, nc=None, score_class=0, all_classes=False, input_hw=(640, 640), mask_hw=(160, 160)):
+        super().__init__(names, nc=nc, score_class=score_class, all_classes=all_classes, input_hw=input_hw)
+        self.mask_hw = mask_hw
+
+    def get_outputs(self):
+        return [FakeValue([1, 4 + self.nc + 32, 8400], name='output0'),
+                FakeValue([1, 32, self.mask_hw[0], self.mask_hw[1]], name='output1')]
+
+    def run(self, output_names, feed):
+        self.last_feed = feed
+        out = np.zeros((1, 4 + self.nc + 32, 8400), dtype=np.float32)
+        rows = range(self.nc) if self.all_classes else [0]
+        for anchor, i in enumerate(rows):
+            cls = i if self.all_classes else self.score_class
+            out[0, :, anchor] = ([320, 320, 100, 100]
+                                 + [0.9 if j == cls else 0.0 for j in range(self.nc)]
+                                 + [1.0] + [0.0] * 31)  # mask coefficient 0 -> the proto region
+        proto = np.zeros((1, 32, *self.mask_hw), dtype=np.float32)
+        proto[0, 0, self.mask_hw[0] // 4:self.mask_hw[0] * 3 // 4,
+              self.mask_hw[1] // 4:self.mask_hw[1] * 3 // 4] = 4.0  # sigmoid -> ~1
+        return [out, proto]
+
+
+def rle_decode(mask):
+    flat, value = [], 0
+    for run in mask['counts']:
+        flat.extend([value] * run)
+        value ^= 1
+    return np.array(flat, dtype=np.uint8).reshape(mask['size'])
 
 
 def png_bytes(size=(64, 64)):
@@ -265,7 +306,7 @@ def test_analyze_with_model_selection(tmp_path, monkeypatch):
     missing = client.post('/analyze', files={'file': ('x.png', payload, 'image/png')})
     assert [m['model_id'] for m in missing.json()['models']] == ['mo7_core', 'dental_002']
     unknown = post('ghost')
-    assert unknown.status_code == 422 and 'ghost' in unknown.json()['detail']
+    assert unknown.status_code == 404 and 'ghost' in unknown.json()['detail']
 
 
 def test_models_and_health_endpoints(tmp_path, monkeypatch):
@@ -278,7 +319,7 @@ def test_models_and_health_endpoints(tmp_path, monkeypatch):
     assert by_id['mo7_core']['classes'] == ['caries', 'lesion', 'impacted']
     health = client.get('/health')
     assert health.status_code == 200
-    assert health.json() == {'status': 'ok', 'models': 2}
+    assert health.json()['status'] == 'ok' and health.json()['models'] == 2
 
 
 def test_class_prefix_keeps_export_contract(tmp_path, monkeypatch):
@@ -318,16 +359,21 @@ def test_shipped_manifest_parses_cleanly():
         ('mo7_core', 'MO7 Core (3-class)', True),
         ('dental_002', 'Dental 002 Refined', True)]
     assert [s.class_prefix for s in specs[:2]] == ['mo7', 'd002']
-    assert not any(s.enabled for s in specs[2:13])
-    assert [s.name for s in specs[2:13]] == ['فقدان الأسنان', 'كسور الأسنان', 'فقدان عظام الفك',
+    specialized = specs[2:13]
+    assert [s.name for s in specialized] == ['فقدان الأسنان', 'كسور الأسنان', 'فقدان عظام الفك',
                                             'الأكياس الفكية', 'الأسنان الزائدة', 'بقايا جذور الأسنان',
                                             'علاج العصب', 'تيجان الأسنان', 'حشوات الأسنان',
                                             'امتصاص جذور الأسنان', 'جير الأسنان']
-    assert [s.class_prefix for s in specs[2:13]] == ['mt', 'ft', 'bl', 'cy', 'st', 'rr', 'rct', 'dc', 'df', 'rres', 'dcalc']
-    assert [s.classes_override for s in specs[2:13]] == [
-        ('missing_tooth',), ('fractured_tooth',), ('bone_loss',), ('cyst',), ('supernumerary_tooth',),
-        ('retained_root',), ('root_canal_treatment',), ('dental_crown',), ('dental_filling',),
-        ('root_resorption',), ('dental_calculus',)]
+    derived = [s for s in specialized if s.derived]
+    assert [s.id for s in derived] == ['missing_tooth', 'fractured_tooth', 'bone_loss', 'cyst',
+                                       'retained_root', 'root_canal_treatment', 'dental_crown',
+                                       'dental_filling', 'root_resorption']
+    assert [s.class_filter for s in derived] == [(6,), (14,), (13,), (28,), (8,), (9,), (1,), (2,), (29,)]
+    assert all(s.source_model == 'loki_31_seg' and s.file is None and s.enabled for s in derived)
+    no_weights = [s for s in specialized if s.no_weights]
+    assert [s.id for s in no_weights] == ['supernumerary_tooth', 'dental_calculus']
+    assert all(not s.enabled and s.file is None for s in no_weights)
+    assert all(s.class_prefix == '' and s.classes_override is None for s in specialized)
     loki = specs[13]
     assert (loki.id, loki.name, loki.enabled) == ('loki_31_seg', 'Loki 31-class Seg', True)
     assert loki.file == ROOT / 'models' / 'loki_31_seg.onnx'
@@ -349,47 +395,61 @@ def test_dental_002_arabic_labels(tmp_path):
     assert outcome['classes'][outcome['detections'][1]['class_id']] == 'd002_Caries'
 
 
-def test_eleven_specialized_models_arabic_labels(tmp_path):
+def test_eleven_specialized_models_arabic_labels():
     manifest_specs, _ = discover_models(MODEL_DIR, MODELS_MANIFEST)
-    expected = {'missing_tooth': 'سن مفقود', 'fractured_tooth': 'سن مكسور', 'bone_loss': 'فقدان العظم',
-                'cyst': 'كيس', 'supernumerary_tooth': 'سن زائد', 'retained_root': 'جذر متبقٍ',
-                'root_canal_treatment': 'علاج جذور', 'dental_crown': 'تاج سني',
-                'dental_filling': 'حشوات الأسنان', 'root_resorption': 'امتصاص جذور الأسنان',
-                'dental_calculus': 'جير الأسنان'}
-    specialized = [replace(s, enabled=True, file=tmp_path / s.file.name) for s in manifest_specs if not s.enabled]
-    for spec in specialized:
-        spec.file.touch()
-    sessions = {spec.file.name: FakeSession(list(spec.classes_override)) for spec in specialized}
-    multi = MultiModelDetector(specialized, session_factory=lambda p, providers=None: sessions[Path(p).name])
-    outcome = multi.analyze(Image.new('RGB', (64, 64)), .45, .35)
-    by_model = {d['model_id']: (d['class_name'], d['label']) for d in outcome['detections']}
-    assert set(by_model) == set(expected)
-    for spec in specialized:
-        class_name, label = by_model[spec.id]
-        assert class_name == f'{spec.class_prefix}_{spec.classes_override[0]}'
-        assert label == expected[spec.id] and label != class_name
+    by_id = {s.id: s for s in manifest_specs}
+    mapped_ids = {'missing_tooth', 'fractured_tooth', 'bone_loss', 'cyst', 'retained_root',
+                  'root_canal_treatment', 'dental_crown', 'dental_filling', 'root_resorption'}
+    for model_id in mapped_ids:
+        spec = by_id[model_id]
+        assert spec.derived and spec.source_model == 'loki_31_seg'
+        source_name = [name for name, value in LO31_MAPPING.items() if value == model_id]
+        assert len(source_name) == 1  # exactly one loki class feeds each derived model
+        assert source_name[0] in LO31_NAMES
+        assert LO31_LABELS[source_name[0]] != source_name[0]  # Arabic label present
+    for model_id in ('supernumerary_tooth', 'dental_calculus'):
+        assert by_id[model_id].no_weights and not by_id[model_id].enabled
+        assert not [name for name, value in LO31_MAPPING.items() if value == model_id]  # no invented mapping
+    assert set(LO31_MAPPING.values()) - {None} == mapped_ids
 
 
-def test_manifest_skips_disabled_models(tmp_path, monkeypatch):
-    manifest_specs, _ = discover_models(MODEL_DIR, MODELS_MANIFEST)
-    specs = [replace(s, file=tmp_path / s.file.name) for s in manifest_specs]
-    for spec in specs:
-        spec.file.touch()
-    sessions = {spec.file.name: FakeSession(['caries']) for spec in specs}
+def test_manifest_skips_disabled_missing_and_no_weights(tmp_path, monkeypatch):
+    for name in ('best.onnx', 'third.onnx', 'loki_31_seg.onnx'):
+        (tmp_path / name).touch()
+    manifest = {'models': [
+        {'id': 'mo7_core', 'name': 'MO7', 'file': 'best.onnx'},
+        {'id': 'off', 'name': 'Off', 'file': 'third.onnx', 'enabled': False},
+        {'id': 'ghost', 'name': 'Ghost', 'file': 'missing.onnx'},
+        {'id': 'supernumerary_tooth', 'name': 'الأسنان الزائدة', 'enabled': False, 'no_weights': True},
+        {'id': 'loki_31_seg', 'name': 'Loki', 'file': 'loki_31_seg.onnx', 'lazy_load': True},
+        {'id': 'missing_tooth', 'name': 'فقدان الأسنان', 'derived': True,
+         'source_model': 'loki_31_seg', 'class_filter': [6]},
+    ]}
+    (tmp_path / 'models.json').write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
+    specs, warnings = discover_models(tmp_path, tmp_path / 'models.json')
+    assert warnings == []
+    sessions = {'best.onnx': FakeSession(['caries']), 'third.onnx': FakeSession(['caries']),
+                'loki_31_seg.onnx': FakeSegSession(LO31_NAMES, all_classes=True)}
     multi = MultiModelDetector(specs, session_factory=lambda p, providers=None: sessions[Path(p).name])
     outcome = multi.analyze(Image.new('RGB', (64, 64)), .45, .35)
-    assert [m['model_id'] for m in outcome['models']] == ['mo7_core', 'dental_002', 'loki_31_seg']
+    assert [m['model_id'] for m in outcome['models']] == ['mo7_core', 'loki_31_seg', 'missing_tooth']
     assert all(m['status'] == 'ok' for m in outcome['models'])
-    outcome = multi.analyze(Image.new('RGB', (64, 64)), .45, .35, ['missing_tooth', 'dental_calculus'])
+    assert [d['class_id'] for d in outcome['detections'] if d['model_id'] == 'missing_tooth'] == [6]
+    outcome = multi.analyze(Image.new('RGB', (64, 64)), .45, .35,
+                            ['off', 'ghost', 'supernumerary_tooth'])
     assert [(m['model_id'], m['status']) for m in outcome['models']] == [
-        ('missing_tooth', 'disabled'), ('dental_calculus', 'disabled')]
+        ('off', 'disabled'), ('ghost', 'missing'), ('supernumerary_tooth', 'no_weights')]
     assert outcome['detections'] == []
-    report = multi.report()['models']
-    assert len(report) == 14 and sum(1 for m in report if m['status'] == 'disabled') == 11
+    report = {m['id']: m for m in multi.report()['models']}
+    assert report['off']['status'] == 'disabled' and report['off']['enabled'] is False
+    assert report['ghost']['status'] == 'missing' and report['ghost']['enabled'] is False
+    assert report['ghost']['warning'].startswith('Model file not found')
+    assert report['supernumerary_tooth']['status'] == 'no_weights' and report['supernumerary_tooth']['enabled'] is False
+    assert report['missing_tooth']['derived'] is True and report['missing_tooth']['source_model'] == 'loki_31_seg'
+    assert report['missing_tooth']['class_count'] == 1
+    assert len(report) == 6
     monkeypatch.setattr(main, 'get_multi_detector', lambda: multi)
-    assert client.get('/health').json() == {'status': 'ok', 'models': 3}
-    models = client.get('/models')
-    assert models.status_code == 200 and len(models.json()['models']) == 14
+    assert client.get('/health').json()['models'] == 2  # mo7_core + loki (derived shares loki's session)
     response = client.post('/analyze', files={'file': ('x.png', png_bytes(), 'image/png')})
     assert response.status_code == 200
 
@@ -397,12 +457,23 @@ def test_manifest_skips_disabled_models(tmp_path, monkeypatch):
 def test_loki_classes_file_contract():
     raw = (ROOT / 'config' / 'loki_31_classes.json').read_bytes()
     assert not raw.startswith(b'\xef\xbb\xbf')  # UTF-8 without BOM
+    data = json.loads(raw.decode('utf-8-sig'))
+    assert data['model_id'] == 'loki_31_seg'
+    classes = data['classes']
+    assert [classes[str(i)]['label_en'] for i in range(31)] == REAL_LO31  # authoritative order
     names, labels, mapping = load_classes_file(ROOT / 'config' / 'loki_31_classes.json')
-    assert len(names) == 31 and len(set(names)) == 31
+    assert names == REAL_LO31 and len(set(names)) == 31
     assert len(labels) == 31 and all(label != name for name, label in labels.items())
     assert set(mapping) == set(names)
     assert all(value is None or value in MO7_11_CLASSES for value in mapping.values())
-    assert set(MO7_11_CLASSES) <= {value for value in mapping.values() if value}
+    mapped = {name: value for name, value in mapping.items() if value}
+    assert mapped == {'Crown': 'dental_crown', 'Filling': 'dental_filling',
+                      'Missing teeth': 'missing_tooth', 'Retained root': 'retained_root',
+                      'Root Canal Treatment': 'root_canal_treatment', 'Bone Loss': 'bone_loss',
+                      'Fracture teeth': 'fractured_tooth', 'Cyst': 'cyst',
+                      'Root resorption': 'root_resorption'}
+    # Only the two no-weights models stay unmapped (nothing in loki represents them).
+    assert set(MO7_11_CLASSES) - set(mapped.values()) == {'supernumerary_tooth', 'dental_calculus'}
 
 
 def test_loki_runner_labels_and_mapping(tmp_path, monkeypatch):
@@ -413,7 +484,7 @@ def test_loki_runner_labels_and_mapping(tmp_path, monkeypatch):
                        lazy_load=True, research_only=True,
                        classes_file=ROOT / 'config' / 'loki_31_classes.json')]
     sessions = {'best.onnx': FakeSession(['caries', 'cyst']),
-                'loki_31_seg.onnx': FakeSession(None, nc=31, all_classes=True)}
+                'loki_31_seg.onnx': FakeSegSession(LO31_NAMES, all_classes=True)}
     multi = MultiModelDetector(specs, session_factory=lambda p, providers=None: sessions[Path(p).name])
     monkeypatch.setattr(main, 'get_multi_detector', lambda: multi)
     body = client.post('/analyze', files={'file': ('x-ray.png', png_bytes(), 'image/png')}).json()
@@ -421,13 +492,17 @@ def test_loki_runner_labels_and_mapping(tmp_path, monkeypatch):
     mo7 = [d for d in body['detections'] if d['model_id'] == 'mo7_core']
     assert len(loki) == 31 and mo7
     by_name = {d['class_name']: d for d in loki}
-    assert by_name['caries']['label'] == 'تسوس' and by_name['caries']['mapped_mo7_11'] == 'dental_filling'
-    assert by_name['deep_caries']['label'] == 'تسوس عميق'
-    assert by_name['impacted_tooth']['label'] == 'سن مطمور' and by_name['impacted_tooth']['mapped_mo7_11'] is None
-    assert by_name['retained_root']['mapped_mo7_11'] == 'retained_root'
+    assert by_name['Missing teeth']['label'] == 'أسنان مفقودة'
+    assert by_name['Missing teeth']['mapped_mo7_11'] == 'missing_tooth'
+    assert by_name['Caries']['label'] == 'تسوس' and by_name['Caries']['mapped_mo7_11'] is None
+    assert by_name['Cyst']['mapped_mo7_11'] == 'cyst'
+    assert by_name['Root resorption']['mapped_mo7_11'] == 'root_resorption'
     assert all(d['mapped_mo7_11'] is None or d['mapped_mo7_11'] in MO7_11_CLASSES for d in loki)
-    assert 'deep_caries' in body['classes'] and 'cyst' in body['classes']
+    assert all(d['mask']['size'] == [64, 64] for d in loki)  # masks un-letterboxed to the original size
+    assert 'Missing teeth' in body['classes'] and 'Cyst' in body['classes']
     assert 'mapped_mo7_11' not in mo7[0]  # unset fields stay out of detections.json
+    report = {m['id']: m for m in multi.report()['models']}
+    assert report['loki_31_seg']['names_verified'] is True  # metadata matches the config
 
 
 def test_lazy_load_and_release(tmp_path):
@@ -486,3 +561,191 @@ def test_letterbox_matches_model_input(tmp_path):
     multi = MultiModelDetector(specs, session_factory=lambda p, providers=None: session)
     multi.analyze(Image.new('RGB', (800, 600)), .45, .35)
     assert session.last_feed['images'].shape == (1, 3, 320, 320)
+
+
+def test_names_verified_metadata_vs_config(tmp_path):
+    (tmp_path / 'm.onnx').touch()
+    classes_file = tmp_path / 'classes.json'
+    classes_file.write_text(json.dumps({'model_id': 'loki_31_seg', 'classes': {
+        '0': {'label_en': 'Alpha', 'label_ar': 'ألفا', 'mapped_mo7_11': 'cyst'},
+        '1': {'label_en': 'Beta', 'label_ar': 'بيتا', 'mapped_mo7_11': None}}}, ensure_ascii=False),
+        encoding='utf-8')
+    # Metadata matches the config -> verified, labels/mappings used.
+    detector = Detector(tmp_path / 'm.onnx', model_id='m', session=FakeSession(['Alpha', 'Beta']),
+                        classes_file=classes_file)
+    assert detector.names_verified is True
+    assert detector.names == ['Alpha', 'Beta']
+    found, _ = detector.analyze(Image.new('RGB', (64, 64)), .45, .35)
+    assert found[0]['label'] == 'ألفا' and found[0]['mapped_mo7_11'] == 'cyst'
+    # Metadata differs -> ONNX names win, Arabic kept only where the English name matches.
+    detector = Detector(tmp_path / 'm.onnx', model_id='m',
+                        session=FakeSession(['Alpha', 'Gamma'], all_classes=True),
+                        classes_file=classes_file)
+    assert detector.names_verified is False
+    assert detector.names == ['Alpha', 'Gamma']
+    assert any('metadata' in warning for warning in detector.warnings)
+    found, _ = detector.analyze(Image.new('RGB', (64, 64)), .45, .35)
+    by_name = {d['class_name']: d for d in found}
+    assert by_name['Alpha']['label'] == 'ألفا' and by_name['Alpha']['mapped_mo7_11'] == 'cyst'
+    assert by_name['Gamma']['label'] == 'Gamma' and by_name['Gamma']['mapped_mo7_11'] is None
+
+
+def test_missing_model_effective_disabled_and_503(tmp_path, monkeypatch):
+    (tmp_path / 'best.onnx').touch()
+    specs = [ModelSpec('mo7_core', 'MO7', tmp_path / 'best.onnx'),
+             ModelSpec('ghost', 'Ghost', tmp_path / 'ghost.onnx')]
+    multi = MultiModelDetector(specs, session_factory=lambda p, providers=None: FakeSession(['caries']))
+    report = {m['id']: m for m in multi.report()['models']}
+    assert report['ghost']['status'] == 'missing' and report['ghost']['enabled'] is False
+    assert report['ghost']['warning'].startswith('Model file not found') and 'ghost.onnx' in report['ghost']['warning']
+    assert report['mo7_core']['enabled'] is True
+    outcome = multi.analyze(Image.new('RGB', (64, 64)), .45, .35)
+    assert [m['model_id'] for m in outcome['models']] == ['mo7_core']  # 'all' skips missing
+    monkeypatch.setattr(main, 'get_multi_detector', lambda: multi)
+    ok = client.post('/analyze', files={'file': ('x.png', png_bytes(), 'image/png')})
+    assert ok.status_code == 200
+    missing = client.post('/analyze', files={'file': ('x.png', png_bytes(), 'image/png')},
+                          data={'models': 'ghost'})
+    assert missing.status_code == 503
+    assert 'Model file not found' in missing.json()['detail']
+
+
+def test_json_responses_utf8_charset(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, 'get_multi_detector', lambda: build_two(tmp_path))
+    responses = [client.get('/health'), client.get('/models'),
+                 client.post('/analyze', files={'file': ('x.png', png_bytes(), 'image/png')}),
+                 client.post('/analyze', files={'file': ('x.png', png_bytes(), 'image/png')},
+                             data={'models': 'ghost'})]
+    for response in responses:
+        assert response.status_code in (200, 404)
+        assert response.headers['content-type'] == 'application/json; charset=utf-8'
+    raw = MODELS_MANIFEST.read_bytes()
+    assert not raw.startswith(b'\xef\xbb\xbf')  # UTF-8 without BOM
+    assert json.loads(raw.decode('utf-8-sig'))['models']
+
+
+def test_seg_mask_rle_matches_original_size(tmp_path):
+    (tmp_path / 'loki_31_seg.onnx').touch()
+    specs = [ModelSpec('loki_31_seg', 'Loki', tmp_path / 'loki_31_seg.onnx', lazy_load=True)]
+    session = FakeSegSession(['tooth', 'other'], input_hw=(640, 640), mask_hw=(160, 160))
+    multi = MultiModelDetector(specs, session_factory=lambda p, providers=None: session)
+    outcome = multi.analyze(Image.new('RGB', (800, 600)), .45, .35)
+    detection = outcome['detections'][0]
+    assert detection['class_name'] == 'tooth'
+    mask = detection['mask']
+    assert mask['size'] == [600, 800]  # RLE size is (height, width) of the ORIGINAL image
+    assert sum(mask['counts']) == 600 * 800
+    set_pixels = int(rle_decode(mask).sum())
+    assert 150000 < set_pixels < 170000  # ~160000 pixels from the proto region after un-letterbox
+    box = detection['box']
+    assert 0 <= box['x1'] < box['x2'] <= 800 and 0 <= box['y1'] < box['y2'] <= 600
+
+
+def test_nine_derived_models_filter_to_their_class(tmp_path):
+    (tmp_path / 'loki_31_seg.onnx').touch()
+    loki = ModelSpec('loki_31_seg', 'Loki', tmp_path / 'loki_31_seg.onnx', lazy_load=True,
+                     classes_file=ROOT / 'config' / 'loki_31_classes.json')
+    filters = {'missing_tooth': 6, 'fractured_tooth': 14, 'bone_loss': 13, 'cyst': 28,
+               'retained_root': 8, 'root_canal_treatment': 9, 'dental_crown': 1,
+               'dental_filling': 2, 'root_resorption': 29}
+    derived = [ModelSpec(model_id, model_id, derived=True, source_model='loki_31_seg',
+                         class_filter=(class_index,))
+               for model_id, class_index in filters.items()]
+    session = FakeSegSession(LO31_NAMES, all_classes=True)
+    multi = MultiModelDetector([loki] + derived, session_factory=lambda p, providers=None: session)
+    image = Image.new('RGB', (64, 64))
+    for spec in derived:
+        outcome = multi.analyze(image, .45, .35, [spec.id])
+        assert [d['class_id'] for d in outcome['detections']] == [spec.class_filter[0]]
+        detection = outcome['detections'][0]
+        assert detection['model_id'] == spec.id
+        name = LO31_NAMES[spec.class_filter[0]]
+        assert detection['class_name'] == name
+        assert detection['label'] == LO31_LABELS[name]
+        assert detection['mapped_mo7_11'] == LO31_MAPPING[name]
+        assert detection['mask']['size'] == [64, 64]
+        assert outcome['classes'] == LO31_NAMES  # full source names keep classes[class_id] == class_name
+        assert outcome['classes'][detection['class_id']] == name
+
+
+def test_no_weights_models_are_clear_and_safe(tmp_path, monkeypatch):
+    (tmp_path / 'best.onnx').touch()
+    specs = [ModelSpec('mo7_core', 'MO7', tmp_path / 'best.onnx'),
+             ModelSpec('supernumerary_tooth', 'الأسنان الزائدة', no_weights=True),
+             ModelSpec('dental_calculus', 'جير الأسنان', no_weights=True)]
+    multi = MultiModelDetector(specs, session_factory=lambda p, providers=None: FakeSession(['caries']))
+    report = {m['id']: m for m in multi.report()['models']}
+    for model_id in ('supernumerary_tooth', 'dental_calculus'):
+        assert report[model_id]['status'] == 'no_weights' and report[model_id]['enabled'] is False
+        assert report[model_id]['warning'] == 'No trained weights; needs a dedicated model'
+        assert report[model_id]['class_count'] == 0
+    outcome = multi.analyze(Image.new('RGB', (64, 64)), .45, .35)  # 'all' skips them
+    assert [m['model_id'] for m in outcome['models']] == ['mo7_core']
+    monkeypatch.setattr(main, 'get_multi_detector', lambda: multi)
+    response = client.post('/analyze', files={'file': ('x.png', png_bytes(), 'image/png')},
+                           data={'models': 'supernumerary_tooth'})
+    assert response.status_code == 503
+    assert 'No trained weights' in response.json()['detail']
+
+
+def test_derived_cache_reuses_loki_inference(tmp_path):
+    (tmp_path / 'loki_31_seg.onnx').touch()
+    loki = ModelSpec('loki_31_seg', 'Loki', tmp_path / 'loki_31_seg.onnx', lazy_load=True)
+    derived_a = ModelSpec('missing_tooth', 'A', derived=True, source_model='loki_31_seg', class_filter=(6,))
+    derived_b = ModelSpec('cyst', 'B', derived=True, source_model='loki_31_seg', class_filter=(28,))
+    session = FakeSegSession(LO31_NAMES, all_classes=True)
+    calls = []
+    original_run = session.run
+
+    def counting_run(output_names, feed):
+        calls.append(1)
+        return original_run(output_names, feed)
+
+    session.run = counting_run
+    multi = MultiModelDetector([loki, derived_a, derived_b],
+                               session_factory=lambda p, providers=None: session,
+                               cache_dir=tmp_path / 'cache')
+    image = Image.new('RGB', (64, 64), (5, 5, 5))
+    first = multi.analyze(image, .45, .35, ['missing_tooth'])
+    assert [d['class_id'] for d in first['detections']] == [6]
+    assert len(calls) == 1
+    second = multi.analyze(image, .45, .35, ['cyst'])
+    assert [d['class_id'] for d in second['detections']] == [28]
+    assert len(calls) == 1  # cross-derived: reused the cached loki inference
+    third = multi.analyze(image, .45, .35, ['missing_tooth', 'cyst', 'loki_31_seg'])
+    assert len(calls) == 1  # loki itself also reuses the cache
+    assert len(third['detections']) == 33  # 31 loki + 1 derived + 1 derived
+    assert sorted({d['model_id'] for d in third['detections']}) == ['cyst', 'loki_31_seg', 'missing_tooth']
+    assert third['timings_ms'] == 0.0
+    multi.analyze(Image.new('RGB', (64, 64), (6, 6, 6)), .45, .35, ['missing_tooth'])
+    assert len(calls) == 2  # a new image runs the source again
+
+
+def test_derived_missing_source_reports_missing(tmp_path, monkeypatch):
+    specs = [ModelSpec('missing_tooth', 'فقدان الأسنان', derived=True,
+                       source_model='loki_31_seg', class_filter=(6,)),
+             ModelSpec('loki_31_seg', 'Loki', tmp_path / 'models' / 'loki_31_seg.onnx', lazy_load=True)]
+    multi = MultiModelDetector(specs, session_factory=lambda p, providers=None: FakeSession(['x']))
+    report = {m['id']: m for m in multi.report()['models']}
+    assert report['missing_tooth']['status'] == 'missing' and report['missing_tooth']['enabled'] is False
+    assert 'loki_31_seg.onnx' in report['missing_tooth']['warning']
+    assert report['missing_tooth']['derived'] is True and report['missing_tooth']['source_model'] == 'loki_31_seg'
+    assert report['missing_tooth']['class_count'] == 1
+    monkeypatch.setattr(main, 'get_multi_detector', lambda: multi)
+    response = client.post('/analyze', files={'file': ('x.png', png_bytes(), 'image/png')},
+                           data={'models': 'missing_tooth'})
+    assert response.status_code == 503
+    assert 'Model file not found' in response.json()['detail']
+
+
+def test_sync_loki_classes_build_preserves_by_name():
+    from scripts.sync_loki_classes import build
+    existing = {'model_id': 'loki_31_seg', 'classes': {
+        '0': {'label_en': 'Caries', 'label_ar': 'تسوس', 'mapped_mo7_11': None},
+        '1': {'label_en': 'Crown', 'label_ar': 'تاج سني', 'mapped_mo7_11': 'dental_crown'}}}
+    data, needs_arabic = build(['Crown', 'Caries', 'Brand new'], existing)
+    classes = data['classes']
+    assert classes['0'] == {'label_en': 'Crown', 'label_ar': 'تاج سني', 'mapped_mo7_11': 'dental_crown'}
+    assert classes['1'] == {'label_en': 'Caries', 'label_ar': 'تسوس', 'mapped_mo7_11': None}
+    assert classes['2'] == {'label_en': 'Brand new', 'label_ar': 'Brand new', 'mapped_mo7_11': None}
+    assert needs_arabic == ['Brand new']
