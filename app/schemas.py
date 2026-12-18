@@ -1,3 +1,5 @@
+from typing import Dict, List, Optional
+
 from pydantic import BaseModel
 
 
@@ -14,17 +16,30 @@ class Detection(BaseModel):
     label: str
     confidence: float
     box: BoundingBox
+    model_id: str = ''
+    model_name: str = ''
+
+
+class ModelStatus(BaseModel):
+    model_id: str
+    model_name: str
+    status: str
+    warning: Optional[str] = None
+    detections: int = 0
+    timings_ms: Optional[float] = None
 
 
 class Timings(BaseModel):
     inference_ms: float
     total_ms: float
+    per_model_ms: Dict[str, float] = {}
 
 
 class AnalysisResponse(BaseModel):
     filename: str
     width: int
     height: int
-    classes: list[str]
-    detections: list[Detection]
+    classes: List[str]
+    detections: List[Detection]
     timings: Timings
+    models: List[ModelStatus] = []
