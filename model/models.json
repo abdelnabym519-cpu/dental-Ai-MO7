@@ -13,6 +13,94 @@
       "file": "dental_002_refined.onnx",
       "enabled": true,
       "class_prefix": "d002"
+    },
+    {
+      "id": "missing_tooth",
+      "name": "فقدان الأسنان",
+      "file": "missing_tooth.onnx",
+      "enabled": false,
+      "class_prefix": "mt",
+      "classes_override": ["missing_tooth"]
+    },
+    {
+      "id": "fractured_tooth",
+      "name": "كسور الأسنان",
+      "file": "fractured_tooth.onnx",
+      "enabled": false,
+      "class_prefix": "ft",
+      "classes_override": ["fractured_tooth"]
+    },
+    {
+      "id": "bone_loss",
+      "name": "فقدان عظام الفك",
+      "file": "bone_loss.onnx",
+      "enabled": false,
+      "class_prefix": "bl",
+      "classes_override": ["bone_loss"]
+    },
+    {
+      "id": "cyst",
+      "name": "الأكياس الفكية",
+      "file": "cyst.onnx",
+      "enabled": false,
+      "class_prefix": "cy",
+      "classes_override": ["cyst"]
+    },
+    {
+      "id": "supernumerary_tooth",
+      "name": "الأسنان الزائدة",
+      "file": "supernumerary_tooth.onnx",
+      "enabled": false,
+      "class_prefix": "st",
+      "classes_override": ["supernumerary_tooth"]
+    },
+    {
+      "id": "retained_root",
+      "name": "بقايا جذور الأسنان",
+      "file": "retained_root.onnx",
+      "enabled": false,
+      "class_prefix": "rr",
+      "classes_override": ["retained_root"]
+    },
+    {
+      "id": "root_canal_treatment",
+      "name": "علاج العصب",
+      "file": "root_canal_treatment.onnx",
+      "enabled": false,
+      "class_prefix": "rct",
+      "classes_override": ["root_canal_treatment"]
+    },
+    {
+      "id": "dental_crown",
+      "name": "تيجان الأسنان",
+      "file": "dental_crown.onnx",
+      "enabled": false,
+      "class_prefix": "dc",
+      "classes_override": ["dental_crown"]
+    },
+    {
+      "id": "dental_filling",
+      "name": "حشوات الأسنان",
+      "file": "dental_filling.onnx",
+      "enabled": false,
+      "class_prefix": "df",
+      "classes_override": ["dental_filling"]
+    },
+    {
+      "id": "root_resorption",
+      "name": "امتصاص جذور الأسنان",
+      "file": "root_resorption.onnx",
+      "enabled": false,
+      "class_prefix": "rres",
+      "classes_override": ["root_resorption"]
+    },
+    {
+      "id": "dental_calculus",
+      "name": "جير الأسنان",
+      "file": "dental_calculus.onnx",
+      "enabled": false,
+      "class_prefix": "dcalc",
+      "classes_override": ["dental_calculus"]
     }
   ]
 }

@@ -1,5 +1,6 @@
 import io
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -8,7 +9,7 @@ from PIL import Image
 
 from app.main import app
 from app import main
-from app.config import ModelSpec, discover_models
+from app.config import MODEL_DIR, MODELS_MANIFEST, ModelSpec, discover_models
 from app.inference import MultiModelDetector, nms, postprocess, read_names
 
 client = TestClient(app)
@@ -25,12 +26,13 @@ class FakeMeta:
 
 
 class FakeSession:
-    """Canned YOLO session: one confident box on anchor 0, output [1, 4 + classes, 8400]."""
+    """Canned YOLO session: confident box on anchor 0 (or one per class), output [1, 4 + classes, 8400]."""
 
-    def __init__(self, names, nc=None, score_class=0):
+    def __init__(self, names, nc=None, score_class=0, all_classes=False):
         self.names = list(names) if names is not None else None
         self.nc = nc if nc is not None else len(self.names or [])
         self.score_class = score_class
+        self.all_classes = all_classes
 
     def get_modelmeta(self):
         if self.names is None:
@@ -45,7 +47,11 @@ class FakeSession:
 
     def run(self, output_names, feed):
         out = np.zeros((1, 4 + self.nc, 8400), dtype=np.float32)
-        out[0, :, 0] = [320, 320, 100, 100] + [0.9 if i == self.score_class else 0.0 for i in range(self.nc)]
+        if self.all_classes:
+            for i in range(self.nc):
+                out[0, :, i] = [320, 320, 100, 100] + [0.9 if j == i else 0.0 for j in range(self.nc)]
+        else:
+            out[0, :, 0] = [320, 320, 100, 100] + [0.9 if j == self.score_class else 0.0 for j in range(self.nc)]
         return [out]
 
 
@@ -298,3 +304,81 @@ def test_analyze_all_models_failed_returns_503(tmp_path, monkeypatch):
     response = client.post('/analyze', files={'file': ('x.png', png_bytes(), 'image/png')})
     assert response.status_code == 503
     assert 'bad model' in response.json()['detail']
+
+
+def test_shipped_manifest_parses_cleanly():
+    specs, warnings = discover_models(MODEL_DIR, MODELS_MANIFEST)
+    assert warnings == []
+    assert len(specs) == 13
+    assert [(s.id, s.name, s.enabled) for s in specs[:2]] == [
+        ('mo7_core', 'MO7 Core (3-class)', True),
+        ('dental_002', 'Dental 002 Refined', True)]
+    assert [s.class_prefix for s in specs[:2]] == ['mo7', 'd002']
+    assert not any(s.enabled for s in specs[2:])
+    assert [s.name for s in specs[2:]] == ['فقدان الأسنان', 'كسور الأسنان', 'فقدان عظام الفك',
+                                          'الأكياس الفكية', 'الأسنان الزائدة', 'بقايا جذور الأسنان',
+                                          'علاج العصب', 'تيجان الأسنان', 'حشوات الأسنان',
+                                          'امتصاص جذور الأسنان', 'جير الأسنان']
+    assert [s.class_prefix for s in specs[2:]] == ['mt', 'ft', 'bl', 'cy', 'st', 'rr', 'rct', 'dc', 'df', 'rres', 'dcalc']
+    assert [s.classes_override for s in specs[2:]] == [
+        ('missing_tooth',), ('fractured_tooth',), ('bone_loss',), ('cyst',), ('supernumerary_tooth',),
+        ('retained_root',), ('root_canal_treatment',), ('dental_crown',), ('dental_filling',),
+        ('root_resorption',), ('dental_calculus',)]
+    assert all(s.source == 'manifest' for s in specs)
+
+
+def test_dental_002_arabic_labels(tmp_path):
+    (tmp_path / 'dental_002_refined.onnx').touch()
+    specs = [ModelSpec('dental_002', 'Dental 002 Refined', tmp_path / 'dental_002_refined.onnx', class_prefix='d002')]
+    names = ['Impacted', 'Caries', 'Periapical Lesion', 'Deep Caries']
+    multi = MultiModelDetector(specs, session_factory=lambda p, providers=None: FakeSession(names, all_classes=True))
+    outcome = multi.analyze(Image.new('RGB', (64, 64)), .45, .35)
+    assert [d['class_name'] for d in outcome['detections']] == [
+        'd002_Impacted', 'd002_Caries', 'd002_Periapical Lesion', 'd002_Deep Caries']
+    assert [d['label'] for d in outcome['detections']] == ['سن مطمور', 'تسوس', 'آفة حول الذروة', 'تسوس عميق']
+    assert outcome['classes'][outcome['detections'][1]['class_id']] == 'd002_Caries'
+
+
+def test_eleven_specialized_models_arabic_labels(tmp_path):
+    manifest_specs, _ = discover_models(MODEL_DIR, MODELS_MANIFEST)
+    expected = {'missing_tooth': 'سن مفقود', 'fractured_tooth': 'سن مكسور', 'bone_loss': 'فقدان العظم',
+                'cyst': 'كيس', 'supernumerary_tooth': 'سن زائد', 'retained_root': 'جذر متبقٍ',
+                'root_canal_treatment': 'علاج جذور', 'dental_crown': 'تاج سني',
+                'dental_filling': 'حشوات الأسنان', 'root_resorption': 'امتصاص جذور الأسنان',
+                'dental_calculus': 'جير الأسنان'}
+    specialized = [replace(s, enabled=True, file=tmp_path / s.file.name) for s in manifest_specs if not s.enabled]
+    for spec in specialized:
+        spec.file.touch()
+    sessions = {spec.file.name: FakeSession(list(spec.classes_override)) for spec in specialized}
+    multi = MultiModelDetector(specialized, session_factory=lambda p, providers=None: sessions[Path(p).name])
+    outcome = multi.analyze(Image.new('RGB', (64, 64)), .45, .35)
+    by_model = {d['model_id']: (d['class_name'], d['label']) for d in outcome['detections']}
+    assert set(by_model) == set(expected)
+    for spec in specialized:
+        class_name, label = by_model[spec.id]
+        assert class_name == f'{spec.class_prefix}_{spec.classes_override[0]}'
+        assert label == expected[spec.id] and label != class_name
+
+
+def test_manifest_skips_disabled_models(tmp_path, monkeypatch):
+    manifest_specs, _ = discover_models(MODEL_DIR, MODELS_MANIFEST)
+    specs = [replace(s, file=tmp_path / s.file.name) for s in manifest_specs]
+    for spec in specs:
+        spec.file.touch()
+    sessions = {spec.file.name: FakeSession(['caries']) for spec in specs}
+    multi = MultiModelDetector(specs, session_factory=lambda p, providers=None: sessions[Path(p).name])
+    outcome = multi.analyze(Image.new('RGB', (64, 64)), .45, .35)
+    assert [m['model_id'] for m in outcome['models']] == ['mo7_core', 'dental_002']
+    assert all(m['status'] == 'ok' for m in outcome['models'])
+    outcome = multi.analyze(Image.new('RGB', (64, 64)), .45, .35, ['missing_tooth', 'dental_calculus'])
+    assert [(m['model_id'], m['status']) for m in outcome['models']] == [
+        ('missing_tooth', 'disabled'), ('dental_calculus', 'disabled')]
+    assert outcome['detections'] == []
+    report = multi.report()['models']
+    assert len(report) == 13 and sum(1 for m in report if m['status'] == 'disabled') == 11
+    monkeypatch.setattr(main, 'get_multi_detector', lambda: multi)
+    assert client.get('/health').json() == {'status': 'ok', 'models': 2}
+    models = client.get('/models')
+    assert models.status_code == 200 and len(models.json()['models']) == 13
+    response = client.post('/analyze', files={'file': ('x.png', png_bytes(), 'image/png')})
+    assert response.status_code == 200

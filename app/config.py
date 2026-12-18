@@ -19,10 +19,21 @@ CANONICAL_MODEL_IDS = {'best.onnx': 'mo7_core', 'dental_002_refined.onnx': 'dent
 CLASS_LABELS = dict(zip(
     ('caries', 'periapical_lesion', 'impacted_tooth', 'root_canal_treatment',
      'dental_crown', 'missing_tooth', 'fractured_tooth', 'dental_calculus',
-     'bone_loss', 'cyst', 'supernumerary_tooth', 'retained_root', 'periodontal_disease'),
+     'bone_loss', 'cyst', 'supernumerary_tooth', 'retained_root', 'periodontal_disease',
+     'dental_filling', 'root_resorption', 'deep_caries', 'impacted'),
     ('تسوس', 'آفة حول الذروة', 'سن مطمور', 'علاج جذور', 'تاج سني', 'سن مفقود',
-     'سن مكسور', 'جير الأسنان', 'فقدان العظم', 'كيس', 'سن زائد', 'جذر متبقٍ', 'مرض دواعم السن')
+     'سن مكسور', 'جير الأسنان', 'فقدان العظم', 'كيس', 'سن زائد', 'جذر متبقٍ', 'مرض دواعم السن',
+     'حشوات الأسنان', 'امتصاص جذور الأسنان', 'تسوس عميق', 'سن مطمور')
 ))
+
+
+def label_for(class_name):
+    """Arabic presentation label for a class key, tolerating Case/Space variants."""
+    for key in (class_name, class_name.lower().replace(' ', '_')):
+        label = CLASS_LABELS.get(key)
+        if label:
+            return label
+    return class_name
 
 
 @dataclass(frozen=True)
