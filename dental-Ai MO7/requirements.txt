@@ -1,7 +1,0 @@
-fastapi
-uvicorn
-python-multipart
-onnxruntime
-numpy
-pillow
-pydantic
