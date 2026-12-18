@@ -47,7 +47,7 @@ MO7_11_CLASSES = ('missing_tooth', 'fractured_tooth', 'bone_loss', 'cyst', 'supe
 class ModelSpec:
     id: str
     name: str
-    file: Path
+    file: Optional[Path] = None
     enabled: bool = True
     class_prefix: str = ''
     classes_override: Optional[Tuple[str, ...]] = None
@@ -56,6 +56,10 @@ class ModelSpec:
     lazy_load: bool = False
     research_only: bool = False
     classes_file: Optional[Path] = None
+    derived: bool = False
+    source_model: Optional[str] = None
+    class_filter: Tuple[int, ...] = ()
+    no_weights: bool = False
 
 
 def resolve_path(value, base_dir=MODEL_DIR):
@@ -69,26 +73,32 @@ def resolve_path(value, base_dir=MODEL_DIR):
 
 
 def load_classes_file(path):
-    """Read a classes JSON: {"classes": [{"id", "name", "label", "mapped_mo7_11"}]}.
+    """Read a classes JSON: {"classes": {"0": {"label_en", "label_ar", "mapped_mo7_11"}, ...}}.
 
-    Returns (names, labels, mapping); mapping values are MO7_11 class ids or None.
+    Returns (names, labels, mapping) in model-index order; labels and mapping are keyed
+    by English name; mapping values are MO7_11 class ids or None.
     """
-    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    data = json.loads(Path(path).read_text(encoding='utf-8-sig'))
     entries = data.get('classes') if isinstance(data, dict) else data
+    if isinstance(entries, dict):
+        order = sorted(entries, key=lambda key: int(key))
+        if [int(key) for key in order] != list(range(len(order))):
+            raise ValueError('classes indices must be contiguous from zero.')
+        entries = [entries[key] for key in order]
     if not isinstance(entries, list) or not entries:
-        raise ValueError('classes file must contain a non-empty "classes" list')
+        raise ValueError('classes file must contain non-empty "classes".')
     names, labels, mapping = [], {}, {}
     for index, entry in enumerate(entries):
-        if not isinstance(entry, dict) or not isinstance(entry.get('name'), str) or not entry['name']:
-            raise ValueError(f'classes file entry {index} needs a "name".')
-        name = entry['name']
+        if not isinstance(entry, dict) or not isinstance(entry.get('label_en'), str) or not entry['label_en']:
+            raise ValueError(f'classes file entry {index} needs a "label_en".')
+        name = entry['label_en']
         if name in labels:
             raise ValueError(f'duplicate class name "{name}" in classes file.')
         names.append(name)
-        label = entry.get('label')
+        label = entry.get('label_ar')
         if label is not None:
             if not isinstance(label, str) or not label:
-                raise ValueError(f'classes file entry "{name}" has an invalid "label".')
+                raise ValueError(f'classes file entry "{name}" has an invalid "label_ar".')
             labels[name] = label
         mapped = entry.get('mapped_mo7_11')
         if mapped is not None and mapped not in MO7_11_CLASSES:
@@ -112,12 +122,20 @@ def _override_names(value):
 def _specs_from_manifest(entries, model_dir):
     specs, warnings, seen = [], [], set()
     for index, entry in enumerate(entries):
-        if not isinstance(entry, dict) or not isinstance(entry.get('file'), str) or not entry['file']:
+        if not isinstance(entry, dict):
+            warnings.append(f'Ignoring models manifest entry {index}: it must be an object.')
+            continue
+        derived = bool(entry.get('derived', False))
+        no_weights = bool(entry.get('no_weights', False))
+        raw_file = entry.get('file')
+        if (not isinstance(raw_file, str) or not raw_file) and not (derived or no_weights):
             warnings.append(f'Ignoring models manifest entry {index}: a "file" is required.')
             continue
-        file = Path(entry['file'])
-        path = resolve_path(entry['file'], model_dir)
-        model_id = str(entry.get('id') or file.stem)
+        path = resolve_path(raw_file, model_dir) if isinstance(raw_file, str) and raw_file else None
+        model_id = str(entry.get('id') or (Path(raw_file).stem if raw_file else entry.get('name') or ''))
+        if not model_id:
+            warnings.append(f'Ignoring models manifest entry {index}: an "id" is required.')
+            continue
         if model_id in seen:
             warnings.append(f'Ignoring models manifest entry {index}: duplicate id "{model_id}".')
             continue
@@ -140,13 +158,28 @@ def _specs_from_manifest(entries, model_dir):
                 classes_file = resolve_path(entry['classes_file'], model_dir)
             else:
                 warnings.append(f'Ignoring classes_file on "{model_id}": it must be a path string.')
+        source_model = entry.get('source_model')
+        source_model = str(source_model) if isinstance(source_model, str) and source_model else None
+        class_filter = ()
+        if entry.get('class_filter') is not None:
+            try:
+                values = [int(value) for value in entry['class_filter']]
+                if not values or any(value < 0 for value in values):
+                    raise ValueError
+                class_filter = tuple(sorted(set(values)))
+            except (TypeError, ValueError):
+                warnings.append(f'Ignoring class_filter on "{model_id}": it must be a list of class indices.')
+        if derived and (source_model is None or not class_filter):
+            warnings.append(f'Ignoring derived entry "{model_id}": source_model and class_filter are required.')
+            continue
         seen.add(model_id)
         specs.append(ModelSpec(id=model_id, name=str(entry.get('name') or model_id), file=path,
                                enabled=bool(entry.get('enabled', True)), class_prefix=prefix,
                                classes_override=override, source='manifest', provider=provider,
                                lazy_load=bool(entry.get('lazy_load', False)),
                                research_only=bool(entry.get('research_only', False)),
-                               classes_file=classes_file))
+                               classes_file=classes_file, derived=derived, source_model=source_model,
+                               class_filter=class_filter, no_weights=no_weights))
     return specs, warnings
 
 
@@ -173,7 +206,7 @@ def discover_models(model_dir=MODEL_DIR, models_manifest=MODELS_MANIFEST):
     model_dir, models_manifest = Path(model_dir), Path(models_manifest)
     if models_manifest.is_file():
         try:
-            data = json.loads(models_manifest.read_text(encoding='utf-8'))
+            data = json.loads(models_manifest.read_text(encoding='utf-8-sig'))
             entries = data.get('models') if isinstance(data, dict) else data
             if not isinstance(entries, list):
                 raise ValueError('the manifest must contain a "models" list')

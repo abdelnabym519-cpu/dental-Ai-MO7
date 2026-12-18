@@ -4,15 +4,33 @@ import time
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .config import CONFIDENCE, IOU, MAX_IMAGE_PIXELS, MAX_UPLOAD_BYTES, STATIC_PATH
 from .inference import get_multi_detector
 from .schemas import AnalysisResponse
 
-app = FastAPI(title="dental-Ai MO7")
+
+class Utf8JSONResponse(JSONResponse):
+    """JSON always advertised as UTF-8 (PowerShell 5.1 reads Arabic via the charset)."""
+    media_type = 'application/json; charset=utf-8'
+
+
+app = FastAPI(title="dental-Ai MO7", default_response_class=Utf8JSONResponse)
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request, exc):
+    return Utf8JSONResponse(status_code=exc.status_code, content={'detail': exc.detail})
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request, exc):
+    return Utf8JSONResponse(status_code=422, content={'detail': jsonable_encoder(exc.errors())})
 
 
 @app.get('/')
@@ -20,10 +38,34 @@ def index():
     return FileResponse(STATIC_PATH, media_type='text/html; charset=utf-8')
 
 
+def _rss_mb():
+    """Server process RSS in MB (Windows process counters; resource elsewhere)."""
+    try:
+        import ctypes
+        class Counters(ctypes.Structure):
+            _fields_ = [('cb', ctypes.c_ulong), ('PageFaultCount', ctypes.c_ulong),
+                        ('PeakWorkingSetSize', ctypes.c_size_t), ('WorkingSetSize', ctypes.c_size_t),
+                        ('QuotaPeakPagedPoolUsage', ctypes.c_size_t), ('QuotaPagedPoolUsage', ctypes.c_size_t),
+                        ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t), ('QuotaNonPagedPoolUsage', ctypes.c_size_t),
+                        ('PagefileUsage', ctypes.c_size_t), ('PeakPagefileUsage', ctypes.c_size_t)]
+        counters = Counters()
+        counters.cb = ctypes.sizeof(counters)
+        ctypes.windll.psapi.GetProcessMemoryInfo(
+            ctypes.windll.kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb)
+        return round(counters.WorkingSetSize / (1024 * 1024), 1)
+    except Exception:
+        try:
+            import resource
+            return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+        except Exception:
+            return None
+
+
 @app.get('/health')
 def health():
     report = get_multi_detector().report()
-    return {'status': 'ok', 'models': sum(1 for model in report['models'] if model['status'] == 'loaded')}
+    return {'status': 'ok', 'models': sum(1 for model in report['models'] if model['status'] == 'loaded'),
+            'rss_mb': _rss_mb()}
 
 
 @app.get('/models')
@@ -56,7 +98,7 @@ def analyze(file: UploadFile = File(...), confidence: float = Form(CONFIDENCE), 
     try:
         outcome = get_multi_detector().analyze(image, confidence, iou, selection)
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        raise HTTPException(404, str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(503, str(exc)) from exc
     except Exception as exc:

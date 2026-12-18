@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel
 
@@ -19,6 +19,7 @@ class Detection(BaseModel):
     model_id: str = ''
     model_name: str = ''
     mapped_mo7_11: Optional[str] = None
+    mask: Optional[Dict[str, Any]] = None
 
 
 class ModelStatus(BaseModel):

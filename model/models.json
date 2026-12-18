@@ -17,90 +17,86 @@
     {
       "id": "missing_tooth",
       "name": "فقدان الأسنان",
-      "file": "missing_tooth.onnx",
-      "enabled": false,
-      "class_prefix": "mt",
-      "classes_override": ["missing_tooth"]
+      "enabled": true,
+      "derived": true,
+      "source_model": "loki_31_seg",
+      "class_filter": [6]
     },
     {
       "id": "fractured_tooth",
       "name": "كسور الأسنان",
-      "file": "fractured_tooth.onnx",
-      "enabled": false,
-      "class_prefix": "ft",
-      "classes_override": ["fractured_tooth"]
+      "enabled": true,
+      "derived": true,
+      "source_model": "loki_31_seg",
+      "class_filter": [14]
     },
     {
       "id": "bone_loss",
       "name": "فقدان عظام الفك",
-      "file": "bone_loss.onnx",
-      "enabled": false,
-      "class_prefix": "bl",
-      "classes_override": ["bone_loss"]
+      "enabled": true,
+      "derived": true,
+      "source_model": "loki_31_seg",
+      "class_filter": [13]
     },
     {
       "id": "cyst",
       "name": "الأكياس الفكية",
-      "file": "cyst.onnx",
-      "enabled": false,
-      "class_prefix": "cy",
-      "classes_override": ["cyst"]
+      "enabled": true,
+      "derived": true,
+      "source_model": "loki_31_seg",
+      "class_filter": [28]
     },
     {
       "id": "supernumerary_tooth",
       "name": "الأسنان الزائدة",
-      "file": "supernumerary_tooth.onnx",
       "enabled": false,
-      "class_prefix": "st",
-      "classes_override": ["supernumerary_tooth"]
+      "no_weights": true
     },
     {
       "id": "retained_root",
       "name": "بقايا جذور الأسنان",
-      "file": "retained_root.onnx",
-      "enabled": false,
-      "class_prefix": "rr",
-      "classes_override": ["retained_root"]
+      "enabled": true,
+      "derived": true,
+      "source_model": "loki_31_seg",
+      "class_filter": [8]
     },
     {
       "id": "root_canal_treatment",
       "name": "علاج العصب",
-      "file": "root_canal_treatment.onnx",
-      "enabled": false,
-      "class_prefix": "rct",
-      "classes_override": ["root_canal_treatment"]
+      "enabled": true,
+      "derived": true,
+      "source_model": "loki_31_seg",
+      "class_filter": [9]
     },
     {
       "id": "dental_crown",
       "name": "تيجان الأسنان",
-      "file": "dental_crown.onnx",
-      "enabled": false,
-      "class_prefix": "dc",
-      "classes_override": ["dental_crown"]
+      "enabled": true,
+      "derived": true,
+      "source_model": "loki_31_seg",
+      "class_filter": [1]
     },
     {
       "id": "dental_filling",
       "name": "حشوات الأسنان",
-      "file": "dental_filling.onnx",
-      "enabled": false,
-      "class_prefix": "df",
-      "classes_override": ["dental_filling"]
+      "enabled": true,
+      "derived": true,
+      "source_model": "loki_31_seg",
+      "class_filter": [2]
     },
     {
       "id": "root_resorption",
       "name": "امتصاص جذور الأسنان",
-      "file": "root_resorption.onnx",
-      "enabled": false,
-      "class_prefix": "rres",
-      "classes_override": ["root_resorption"]
+      "enabled": true,
+      "derived": true,
+      "source_model": "loki_31_seg",
+      "class_filter": [29]
     },
     {
       "id": "dental_calculus",
       "name": "جير الأسنان",
-      "file": "dental_calculus.onnx",
       "enabled": false,
-      "class_prefix": "dcalc",
-      "classes_override": ["dental_calculus"]
+      "no_weights": true
     },
     {
       "id": "loki_31_seg",
