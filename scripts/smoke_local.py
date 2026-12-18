@@ -85,7 +85,7 @@ def main(argv):
     image_path = Path(argv[1])
     base = (argv[2] if len(argv) > 2 else 'http://127.0.0.1:8000').rstrip('/')
     if not image_path.is_file():
-        print(f'Image not found: {image_path}', file=sys.stderr)
+        print(f'Image not found (pass the path to an existing image file): {image_path}', file=sys.stderr)
         return 1
 
     print(f'server: {base}')

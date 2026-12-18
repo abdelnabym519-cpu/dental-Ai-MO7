@@ -1,4 +1,3 @@
-import ast
 import gc
 import hashlib
 import json
@@ -12,27 +11,15 @@ from PIL import Image
 
 from .config import (CACHE_DIR, CANONICAL_MODEL_IDS, IMAGE_SIZE, MODEL_PATH, ROOT,
                      discover_models, label_for, load_classes_file)
+from .names_meta import parse_names
 
 
 def read_names(metadata):
+    """Parse the ONNX "names" metadata (Ultralytics dict literal, list, or JSON)."""
     raw = metadata.get('names')
     if not raw:
         raise ValueError('ONNX model metadata must contain class names in "names".')
-    try:
-        try:
-            names = json.loads(raw)
-        except json.JSONDecodeError:
-            names = ast.literal_eval(raw)
-        if isinstance(names, dict):
-            pairs = sorted((int(k), v) for k, v in names.items())
-            if [k for k, _ in pairs] != list(range(len(pairs))):
-                raise ValueError('Class indices must be contiguous from zero.')
-            names = [v for _, v in pairs]
-        if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
-            raise ValueError('Invalid class names.')
-        return names
-    except (SyntaxError, TypeError, ValueError) as exc:
-        raise ValueError('Invalid ONNX class names metadata.') from exc
+    return parse_names(raw)
 
 
 def resolve_names(names, count):
