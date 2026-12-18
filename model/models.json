@@ -1,0 +1,18 @@
+{
+  "models": [
+    {
+      "id": "mo7_core",
+      "name": "MO7 Core (3-class)",
+      "file": "best.onnx",
+      "enabled": true,
+      "class_prefix": "mo7"
+    },
+    {
+      "id": "dental_002",
+      "name": "Dental 002 Refined",
+      "file": "dental_002_refined.onnx",
+      "enabled": true,
+      "class_prefix": "d002"
+    }
+  ]
+}

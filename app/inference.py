@@ -130,6 +130,8 @@ class Detector:
         self.model_id = model_id or CANONICAL_MODEL_IDS.get(self.path.name, self.path.stem)
         self.model_name = model_name or self.model_id
         self.class_prefix = class_prefix or ''
+        if self.class_prefix and self.class_prefix[-1].isalnum():
+            self.class_prefix += '_'  # keep namespacing readable: 'mo7' -> 'mo7_caries'
         self.warnings = []
         if session is None:
             if not self.path.is_file():

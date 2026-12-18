@@ -271,6 +271,22 @@ def test_models_and_health_endpoints(tmp_path, monkeypatch):
     assert health.json() == {'status': 'ok', 'models': 2}
 
 
+def test_class_prefix_keeps_export_contract(tmp_path, monkeypatch):
+    (tmp_path / 'best.onnx').touch()
+    specs = [ModelSpec('mo7_core', 'MO7 Core (3-class)', tmp_path / 'best.onnx', class_prefix='mo7')]
+    multi = MultiModelDetector(specs, session_factory=lambda p, providers=None: FakeSession(['caries', 'cyst']))
+    monkeypatch.setattr(main, 'get_multi_detector', lambda: multi)
+    response = client.post('/analyze', files={'file': ('x-ray.png', png_bytes(), 'image/png')})
+    body = response.json()
+    detection = body['detections'][0]
+    assert set(detection) == {'class_id', 'class_name', 'label', 'confidence', 'box', 'model_id', 'model_name'}
+    assert set(detection['box']) == {'x1', 'y1', 'x2', 'y2'}
+    assert detection['class_name'] == 'mo7_caries'
+    assert detection['label'] == 'تسوس'
+    assert body['classes'] == ['mo7_caries', 'mo7_cyst']
+    assert body['classes'][detection['class_id']] == detection['class_name']
+
+
 def test_analyze_all_models_failed_returns_503(tmp_path, monkeypatch):
     (tmp_path / 'best.onnx').touch()
     specs = [ModelSpec('mo7_core', 'mo7_core', tmp_path / 'best.onnx')]
