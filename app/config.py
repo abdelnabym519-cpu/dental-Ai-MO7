@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MODEL_DIR = ROOT / 'model'
 MODEL_PATH = MODEL_DIR / 'best.onnx'
 MODELS_MANIFEST = MODEL_DIR / 'models.json'
+CACHE_DIR = ROOT / 'cache'
 STATIC_PATH = ROOT / 'app' / 'static' / 'index.html'
 IMAGE_SIZE = 640
 CONFIDENCE = 0.45
@@ -36,6 +37,12 @@ def label_for(class_name):
     return class_name
 
 
+# The MO7 specialized-class scheme targeted by mapped_mo7_11.
+MO7_11_CLASSES = ('missing_tooth', 'fractured_tooth', 'bone_loss', 'cyst', 'supernumerary_tooth',
+                  'retained_root', 'root_canal_treatment', 'dental_crown', 'dental_filling',
+                  'root_resorption', 'dental_calculus')
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     id: str
@@ -45,6 +52,49 @@ class ModelSpec:
     class_prefix: str = ''
     classes_override: Optional[Tuple[str, ...]] = None
     source: str = 'manifest'
+    provider: str = 'CPUExecutionProvider'
+    lazy_load: bool = False
+    research_only: bool = False
+    classes_file: Optional[Path] = None
+
+
+def resolve_path(value, base_dir=MODEL_DIR):
+    """Bare filenames resolve inside model/; explicit paths resolve from the repo root."""
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    if '/' in value or '\\' in value:
+        return ROOT / path
+    return base_dir / path
+
+
+def load_classes_file(path):
+    """Read a classes JSON: {"classes": [{"id", "name", "label", "mapped_mo7_11"}]}.
+
+    Returns (names, labels, mapping); mapping values are MO7_11 class ids or None.
+    """
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    entries = data.get('classes') if isinstance(data, dict) else data
+    if not isinstance(entries, list) or not entries:
+        raise ValueError('classes file must contain a non-empty "classes" list')
+    names, labels, mapping = [], {}, {}
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict) or not isinstance(entry.get('name'), str) or not entry['name']:
+            raise ValueError(f'classes file entry {index} needs a "name".')
+        name = entry['name']
+        if name in labels:
+            raise ValueError(f'duplicate class name "{name}" in classes file.')
+        names.append(name)
+        label = entry.get('label')
+        if label is not None:
+            if not isinstance(label, str) or not label:
+                raise ValueError(f'classes file entry "{name}" has an invalid "label".')
+            labels[name] = label
+        mapped = entry.get('mapped_mo7_11')
+        if mapped is not None and mapped not in MO7_11_CLASSES:
+            raise ValueError(f'classes file entry "{name}" maps to unknown mo7_11 class "{mapped}".')
+        mapping[name] = mapped
+    return names, labels, mapping
 
 
 def _override_names(value):
@@ -66,7 +116,7 @@ def _specs_from_manifest(entries, model_dir):
             warnings.append(f'Ignoring models manifest entry {index}: a "file" is required.')
             continue
         file = Path(entry['file'])
-        path = file if file.is_absolute() else model_dir / file
+        path = resolve_path(entry['file'], model_dir)
         model_id = str(entry.get('id') or file.stem)
         if model_id in seen:
             warnings.append(f'Ignoring models manifest entry {index}: duplicate id "{model_id}".')
@@ -80,10 +130,23 @@ def _specs_from_manifest(entries, model_dir):
         if not isinstance(prefix, str):
             warnings.append(f'Ignoring class_prefix on "{model_id}": it must be a string.')
             prefix = ''
+        provider = entry.get('provider') or 'CPUExecutionProvider'
+        if not isinstance(provider, str) or not provider:
+            warnings.append(f'Ignoring provider on "{model_id}": it must be a string.')
+            provider = 'CPUExecutionProvider'
+        classes_file = None
+        if entry.get('classes_file') is not None:
+            if isinstance(entry['classes_file'], str) and entry['classes_file']:
+                classes_file = resolve_path(entry['classes_file'], model_dir)
+            else:
+                warnings.append(f'Ignoring classes_file on "{model_id}": it must be a path string.')
         seen.add(model_id)
         specs.append(ModelSpec(id=model_id, name=str(entry.get('name') or model_id), file=path,
                                enabled=bool(entry.get('enabled', True)), class_prefix=prefix,
-                               classes_override=override, source='manifest'))
+                               classes_override=override, source='manifest', provider=provider,
+                               lazy_load=bool(entry.get('lazy_load', False)),
+                               research_only=bool(entry.get('research_only', False)),
+                               classes_file=classes_file))
     return specs, warnings
 
 

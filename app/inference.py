@@ -1,4 +1,6 @@
 import ast
+import gc
+import hashlib
 import json
 import time
 from functools import lru_cache
@@ -8,8 +10,8 @@ import numpy as np
 import onnxruntime as ort
 from PIL import Image
 
-from .config import (CANONICAL_MODEL_IDS, IMAGE_SIZE, MODEL_PATH,
-                     discover_models, label_for)
+from .config import (CACHE_DIR, CANONICAL_MODEL_IDS, IMAGE_SIZE, MODEL_PATH,
+                     discover_models, label_for, load_classes_file)
 
 
 def read_names(metadata):
@@ -45,13 +47,15 @@ def class_count_from_shape(shape):
     return min(dims) - 4 if len(dims) == 2 and min(dims) > 4 else None
 
 
-def letterbox(image):
+def letterbox(image, size=IMAGE_SIZE):
+    """size: square side or (width, height) of the model input."""
+    tw, th = (size, size) if isinstance(size, int) else size
     w, h = image.size
-    scale = min(IMAGE_SIZE / w, IMAGE_SIZE / h)
+    scale = min(tw / w, th / h)
     nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
     resized = image.resize((nw, nh), Image.Resampling.BILINEAR)
-    left, top = (IMAGE_SIZE - nw) // 2, (IMAGE_SIZE - nh) // 2
-    canvas = Image.new('RGB', (IMAGE_SIZE, IMAGE_SIZE), (114, 114, 114))
+    left, top = (tw - nw) // 2, (th - nh) // 2
+    canvas = Image.new('RGB', (tw, th), (114, 114, 114))
     canvas.paste(resized, (left, top))
     tensor = np.asarray(canvas, dtype=np.float32).transpose(2, 0, 1)[None] / 255.0
     return tensor, (left, top, nw / w, nh / h)
@@ -125,7 +129,7 @@ class Detector:
     """One YOLO ONNX detection model on CPUExecutionProvider."""
 
     def __init__(self, path=MODEL_PATH, *, model_id=None, model_name=None, class_prefix='',
-                 classes_override=None, session=None):
+                 classes_override=None, classes_file=None, session=None):
         self.path = Path(path)
         self.model_id = model_id or CANONICAL_MODEL_IDS.get(self.path.name, self.path.stem)
         self.model_name = model_name or self.model_id
@@ -142,14 +146,19 @@ class Detector:
         if len(inputs) != 1 or inputs[0].type != 'tensor(float)':
             raise ValueError('Expected one float32 YOLO image input.')
         shape = inputs[0].shape
-        if len(shape) != 4 or any(isinstance(v, int) and v != expected for v, expected in zip(shape, (1, 3, 640, 640))):
-            raise ValueError('Expected NCHW input shape [1, 3, 640, 640].')
+        if len(shape) != 4 or (isinstance(shape[0], int) and shape[0] != 1) or (isinstance(shape[1], int) and shape[1] != 3):
+            raise ValueError('Expected NCHW image input [1, 3, height, width].')
+        self.input_size = (shape[3] if isinstance(shape[3], int) and shape[3] > 0 else IMAGE_SIZE,
+                           shape[2] if isinstance(shape[2], int) and shape[2] > 0 else IMAGE_SIZE)
         self.input_name = inputs[0].name
         outputs = session.get_outputs()
         if not outputs or len(outputs[0].shape) != 3:
             raise ValueError('Expected one YOLO detection output shaped [1, 4 + classes, anchors].')
         self.output_shape = tuple(outputs[0].shape)
         self.classes_override = tuple(classes_override) if classes_override is not None else None
+        self.file_names, self.file_labels, self.file_mapping = None, {}, None
+        if classes_file is not None:
+            self.file_names, self.file_labels, self.file_mapping = load_classes_file(classes_file)
         try:
             self.metadata_names = read_names(session.get_modelmeta().custom_metadata_map)
         except ValueError as exc:
@@ -162,7 +171,8 @@ class Detector:
             self.warnings.append(message)
 
     def _resolve_names(self, count):
-        base = self.classes_override if self.classes_override is not None else self.metadata_names
+        base = self.file_names if self.file_names is not None else (
+            self.classes_override if self.classes_override is not None else self.metadata_names)
         if count is None:
             names = list(base or [])
         elif base is not None and len(base) == count:
@@ -177,18 +187,19 @@ class Detector:
         return [self.class_prefix + name for name in names]
 
     def analyze(self, image, confidence, iou):
-        tensor, transform = letterbox(image)
+        tensor, transform = letterbox(image, self.input_size)
         start = time.perf_counter()
         output = self.session.run(None, {self.input_name: tensor})[0]
         elapsed = (time.perf_counter() - start) * 1000
         self.names = self._resolve_names(class_count_from_shape(np.asarray(output).shape))
         detections = postprocess(output, self.names, *image.size, transform, confidence, iou)
-        if self.class_prefix:
-            for detection in detections:
-                raw = detection['class_name'][len(self.class_prefix):]
-                label = label_for(raw)
-                if label != raw:
-                    detection['label'] = label
+        for detection in detections:
+            raw = detection['class_name'][len(self.class_prefix):] if self.class_prefix else detection['class_name']
+            label = self.file_labels.get(raw) or label_for(raw)
+            if label != raw:
+                detection['label'] = label
+            if self.file_mapping is not None:
+                detection['mapped_mo7_11'] = self.file_mapping.get(raw)
         return detections, elapsed
 
 
@@ -197,15 +208,23 @@ def _cpu_session(path, providers=None):
 
 
 class MultiModelDetector:
-    """Runs several YOLO ONNX models on one image, caching each InferenceSession per model file."""
+    """Runs several YOLO ONNX models on one image, caching each InferenceSession per model file.
 
-    def __init__(self, specs=None, session_factory=None, discovery_warnings=None):
+    Lazy specs load their session on first use and release it again when the runner
+    switches to another lazy model (max_lazy_sessions is the tight-memory policy).
+    """
+
+    def __init__(self, specs=None, session_factory=None, discovery_warnings=None,
+                 cache_dir=None, max_lazy_sessions=1):
         if specs is None:
             specs, discovery_warnings = discover_models()
         self.specs = list(specs)
         self.discovery_warnings = list(discovery_warnings or ())
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.max_lazy_sessions = max(1, int(max_lazy_sessions))
         self._factory = session_factory or _cpu_session
         self._sessions, self._units, self._status = {}, {}, {}
+        self._lazy_loaded = []
         for spec in self.specs:
             self._load(spec)
 
@@ -216,16 +235,48 @@ class MultiModelDetector:
         if not spec.file.is_file():
             self._status[spec.id] = ('missing', f'Model file not found: {spec.file.name}')
             return
+        if spec.lazy_load:
+            self._status[spec.id] = ('lazy', None)  # session loads on first use
+            return
+        error = self._load_session(spec)
+        self._status[spec.id] = ('error', error) if error else ('loaded', None)
+
+    def _load_session(self, spec):
         try:
             key = spec.file.resolve()
             if key not in self._sessions:
-                self._sessions[key] = self._factory(str(spec.file), providers=['CPUExecutionProvider'])
+                self._sessions[key] = self._factory(str(spec.file), providers=[spec.provider])
             self._units[spec.id] = Detector(spec.file, model_id=spec.id, model_name=spec.name,
                                             class_prefix=spec.class_prefix,
                                             classes_override=spec.classes_override,
+                                            classes_file=spec.classes_file,
                                             session=self._sessions[key])
+            return None
         except Exception as exc:  # skip incompatible models gracefully
-            self._status[spec.id] = ('error', f'{type(exc).__name__}: {exc}')
+            return f'{type(exc).__name__}: {exc}'
+
+    def _ensure_loaded(self, spec):
+        error = self._load_session(spec)
+        if error:
+            self._status[spec.id] = ('error', error)
+            return False
+        self._status[spec.id] = ('loaded', None)
+        self._lazy_loaded.append(spec.id)
+        self._release_lazy(keep=self.max_lazy_sessions)
+        return True
+
+    def _release_lazy(self, keep):
+        evicted = []
+        while len(self._lazy_loaded) > keep:
+            victim = self._lazy_loaded.pop(0)
+            self._units.pop(victim, None)
+            self._status[victim] = ('lazy', None)
+            evicted.append(victim)
+        if evicted:
+            for key in [k for k in list(self._sessions)
+                        if not any(u.path.resolve() == k for u in self._units.values())]:
+                self._sessions.pop(key, None)
+            gc.collect()
 
     def _select(self, model_ids):
         if model_ids is None:
@@ -238,9 +289,18 @@ class MultiModelDetector:
         return [by_id[model_id] for model_id in wanted]
 
     def analyze(self, image, confidence, iou, model_ids=None):
+        selection = self._select(model_ids)
+        key = self._cache_key(image, selection, confidence, iou) if self.cache_dir is not None else None
+        if key is not None:
+            cached = self._cache_get(key)
+            if cached is not None:
+                return cached
         detections, classes, reports, per_model_ms = [], [], [], {}
-        for spec in self._select(model_ids):
+        for spec in selection:
             unit = self._units.get(spec.id)
+            if unit is None and self._status.get(spec.id, ('',))[0] == 'lazy':
+                self._ensure_loaded(spec)
+                unit = self._units.get(spec.id)
             if unit is None:
                 status, warning = self._status[spec.id]
                 reports.append(dict(model_id=spec.id, model_name=spec.name, status=status,
@@ -262,8 +322,42 @@ class MultiModelDetector:
             reports.append(dict(model_id=spec.id, model_name=spec.name, status='ok',
                                 warning='; '.join(unit.warnings) or None,
                                 detections=len(found), timings_ms=elapsed))
-        return dict(classes=classes, detections=detections, models=reports,
-                    timings_ms=sum(per_model_ms.values()), per_model_ms=per_model_ms)
+        outcome = dict(classes=classes, detections=detections, models=reports,
+                       timings_ms=sum(per_model_ms.values()), per_model_ms=per_model_ms)
+        if key is not None and reports and all(m['status'] in ('ok', 'missing', 'disabled') for m in reports):
+            self._cache_put(key, outcome)
+        return outcome
+
+    def _cache_key(self, image, selection, confidence, iou):
+        digest = hashlib.sha256()
+        digest.update(f'{image.mode}{image.size}'.encode('utf-8'))
+        digest.update(image.tobytes())
+        for spec in selection:
+            stat = spec.file.stat() if spec.file.is_file() else None
+            fingerprint = f'{stat.st_size}:{stat.st_mtime_ns}' if stat else 'missing'
+            digest.update(f'|{spec.id}:{spec.file.name}:{fingerprint}'.encode('utf-8'))
+        digest.update(f'|{confidence:.6f}|{iou:.6f}'.encode('utf-8'))
+        return digest.hexdigest()
+
+    def _cache_get(self, key):
+        try:
+            outcome = json.loads((self.cache_dir / f'{key}.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(outcome, dict) or 'detections' not in outcome or 'models' not in outcome:
+            return None
+        for model in outcome['models']:
+            model['timings_ms'] = 0.0
+        outcome['timings_ms'] = 0.0
+        outcome['per_model_ms'] = {model_id: 0.0 for model_id in outcome.get('per_model_ms', {})}
+        return outcome
+
+    def _cache_put(self, key, outcome):
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            (self.cache_dir / f'{key}.json').write_text(json.dumps(outcome, ensure_ascii=False), encoding='utf-8')
+        except OSError:
+            pass
 
     def report(self):
         items = []
@@ -274,11 +368,21 @@ class MultiModelDetector:
                 names, count = list(unit.names), class_count_from_shape(unit.output_shape)
             else:
                 status, warning = self._status[spec.id]
-                names, count = [], None
+                names, count = self._idle_names(spec), None
             items.append(dict(id=spec.id, name=spec.name, file=spec.file.name, enabled=spec.enabled,
                               status=status, warning=warning, classes=names,
-                              class_count=count if count is not None else len(names)))
+                              class_count=count if count is not None else len(names),
+                              provider=spec.provider, lazy_load=spec.lazy_load,
+                              research_only=spec.research_only))
         return dict(models=items, warnings=list(self.discovery_warnings))
+
+    def _idle_names(self, spec):
+        if spec.classes_file is not None:
+            try:
+                return list(load_classes_file(spec.classes_file)[0])
+            except (OSError, ValueError):
+                return []
+        return []
 
 
 @lru_cache(maxsize=1)
@@ -288,4 +392,4 @@ def get_detector():
 
 @lru_cache(maxsize=1)
 def get_multi_detector():
-    return MultiModelDetector()
+    return MultiModelDetector(cache_dir=CACHE_DIR)

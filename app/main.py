@@ -31,7 +31,7 @@ def models():
     return get_multi_detector().report()
 
 
-@app.post('/analyze', response_model=AnalysisResponse)
+@app.post('/analyze', response_model=AnalysisResponse, response_model_exclude_unset=True)
 def analyze(file: UploadFile = File(...), confidence: float = Form(CONFIDENCE), iou: float = Form(IOU),
             models: str = Form('all')):
     start = time.perf_counter()
