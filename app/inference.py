@@ -8,8 +8,8 @@ import numpy as np
 import onnxruntime as ort
 from PIL import Image
 
-from .config import (CANONICAL_MODEL_IDS, CLASS_LABELS, IMAGE_SIZE, MODEL_PATH,
-                     discover_models)
+from .config import (CANONICAL_MODEL_IDS, IMAGE_SIZE, MODEL_PATH,
+                     discover_models, label_for)
 
 
 def read_names(metadata):
@@ -116,7 +116,7 @@ def postprocess(output, names, width, height, transform, confidence, iou):
         selected.extend(indices[nms(boxes[indices], scores[indices], iou)])
     selected.sort(key=lambda i: (-float(scores[i]), int(i)))
     return [dict(class_id=int(ids[i]), class_name=names[ids[i]],
-                 label=CLASS_LABELS.get(names[ids[i]], names[ids[i]]),
+                 label=label_for(names[ids[i]]),
                  confidence=float(scores[i]),
                  box=dict(zip(('x1', 'y1', 'x2', 'y2'), map(float, boxes[i])))) for i in selected]
 
@@ -186,7 +186,9 @@ class Detector:
         if self.class_prefix:
             for detection in detections:
                 raw = detection['class_name'][len(self.class_prefix):]
-                detection['label'] = CLASS_LABELS.get(raw, detection['label'])
+                label = label_for(raw)
+                if label != raw:
+                    detection['label'] = label
         return detections, elapsed
 
 
