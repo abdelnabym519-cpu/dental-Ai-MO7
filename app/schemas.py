@@ -55,3 +55,52 @@ class PdfReportRequest(BaseModel):
     models_used: List[ModelStatus] = []
     timings: Optional[Timings] = None
     image_base64: str = ''
+    original_image_base64: str = ''
+    heatmap_image_base64: str = ''
+    segmentation: Optional[Dict[str, Any]] = None
+    chart: Optional[Dict[str, Any]] = None
+    comparison: Optional[Dict[str, Any]] = None
+    model_meta: Optional[List[Dict[str, Any]]] = None
+
+
+class AnalysisPayload(BaseModel):
+    """A stored/echoed analysis (compare, assistant, history)."""
+    filename: str = ''
+    width: int = 0
+    height: int = 0
+    classes: List[str] = []
+    detections: List[Detection] = []
+    timings: Optional[Timings] = None
+    models: List[ModelStatus] = []
+
+
+class XaiHeatmapRequest(BaseModel):
+    image_base64: str
+    detections: List[Detection] = []
+    alpha: float = 0.45
+
+
+class ChartRequest(BaseModel):
+    detections: List[Detection] = []
+    width: int
+    height: int
+
+
+class CompareRequest(BaseModel):
+    baseline: AnalysisPayload
+    follow_up: AnalysisPayload
+
+
+class EvaluationRequest(BaseModel):
+    """Ingest real metrics, or predictions + ground truth to compute them."""
+    name: str = ''
+    metrics: Optional[Dict[str, Any]] = None
+    predictions: Optional[List[Dict[str, Any]]] = None
+    ground_truth: Optional[List[Dict[str, Any]]] = None
+    iou_threshold: float = 0.5
+
+
+class AssistantRequest(BaseModel):
+    question: str
+    analysis: Optional[AnalysisPayload] = None
+    comparison: Optional[Dict[str, Any]] = None
