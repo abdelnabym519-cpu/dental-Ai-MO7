@@ -20,6 +20,7 @@ class Detection(BaseModel):
     model_name: str = ''
     mapped_mo7_11: Optional[str] = None
     mask: Optional[Dict[str, Any]] = None
+    label_ar: Optional[str] = None
 
 
 class ModelStatus(BaseModel):
@@ -45,3 +46,12 @@ class AnalysisResponse(BaseModel):
     detections: List[Detection]
     timings: Timings
     models: List[ModelStatus] = []
+
+
+class PdfReportRequest(BaseModel):
+    """Body of POST /report/pdf: the current analysis plus the annotated image."""
+    filename: str = ''
+    detections: List[Detection] = []
+    models_used: List[ModelStatus] = []
+    timings: Optional[Timings] = None
+    image_base64: str = ''

@@ -5,3 +5,6 @@ onnxruntime
 numpy
 pillow
 pydantic
+reportlab
+arabic-reshaper
+python-bidi
