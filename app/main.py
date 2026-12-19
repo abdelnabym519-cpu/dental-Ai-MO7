@@ -1,3 +1,5 @@
+import base64
+import binascii
 import io
 import logging
 import time
@@ -6,12 +8,14 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .config import CONFIDENCE, IOU, MAX_IMAGE_PIXELS, MAX_UPLOAD_BYTES, STATIC_PATH
 from .inference import get_multi_detector
-from .schemas import AnalysisResponse
+from .labels_ar import label_map
+from .pdf_report import generate_pdf
+from .schemas import AnalysisResponse, PdfReportRequest
 
 
 class Utf8JSONResponse(JSONResponse):
@@ -71,6 +75,47 @@ def health():
 @app.get('/models')
 def models():
     return get_multi_detector().report()
+
+
+@app.get('/labels')
+def labels():
+    """Class-name -> Arabic label map (the UI's shared Arabic resolver source)."""
+    return label_map()
+
+
+def _decode_report_image(value):
+    """Decode the report image (data URL or raw base64); None when empty."""
+    if not value:
+        return None
+    data = value.split(',', 1)[1] if value.startswith('data:') and ',' in value else value
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(400, 'Invalid base64 image data.') from exc
+    if not raw:
+        return None
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, 'Image exceeds the 20 MB limit.')
+    try:
+        with Image.open(io.BytesIO(raw)) as source:
+            if source.width * source.height > MAX_IMAGE_PIXELS:
+                raise HTTPException(413, 'Image exceeds the pixel limit.')
+    except HTTPException:
+        raise
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise HTTPException(400, 'Invalid or unsupported image.') from exc
+    return raw
+
+
+@app.post('/report/pdf')
+def report_pdf(payload: PdfReportRequest):
+    """Build the RTL Arabic PDF report for the current analysis."""
+    data = payload.model_dump(exclude_unset=True)
+    pdf_bytes = generate_pdf(data.get('detections') or [], data.get('models_used') or (),
+                             data.get('timings'), _decode_report_image(payload.image_base64),
+                             data.get('filename') or '')
+    return Response(content=pdf_bytes, media_type='application/pdf',
+                    headers={'Content-Disposition': 'attachment; filename="dental_report.pdf"'})
 
 
 @app.post('/analyze', response_model=AnalysisResponse, response_model_exclude_unset=True)
